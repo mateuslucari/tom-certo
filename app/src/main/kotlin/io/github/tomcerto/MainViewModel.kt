@@ -14,8 +14,6 @@ import org.schabi.newpipe.extractor.Page
 
 private const val MAX_RENEWALS = 3
 
-data class Transfer(val title: String, val step: String = "Preparando", val progress: Float = 0f)
-
 data class UiState(
     val tab: Int = 0,
     val playerOpen: Boolean = false,
@@ -23,6 +21,8 @@ data class UiState(
     val playlistId: String? = null,
     val query: String = "",
     val searching: Boolean = false,
+    /** Verdadeiro quando a tela inicial mostra resultados em vez de sugestões. */
+    val searched: Boolean = false,
     val results: List<SearchResult> = emptyList(),
     val nextPage: Page? = null,
     val loadingMore: Boolean = false,
@@ -32,15 +32,15 @@ data class UiState(
     val opening: String? = null,
     /** Vídeo da internet que está no player. */
     val online: Video? = null,
-    val transfer: Transfer? = null,
     val message: String? = null,
 )
 
 @UnstableApi
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val playback = Playback.get(application)
-    private val library = playback.library
-    private val exporter = Exporter(application)
+    val library = playback.library
+    val downloads = Downloads.get(application)
+    val history = History(application)
 
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
@@ -49,7 +49,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var moreJob: Job? = null
     private var searchedQuery = ""
     private var openJob: Job? = null
-    private var transferJob: Job? = null
 
     /** Quantas vezes o endereço do vídeo atual já foi renovado. */
     private var renewals = 0
@@ -71,6 +70,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val fresh = Youtube.load("https://www.youtube.com/watch?v=${video.id}")
                 playback.playOnline(fresh, positionMs)
+                history.add(fresh)
                 _state.update { it.copy(opening = null, online = fresh) }
             } catch (error: CancellationException) {
                 throw error
@@ -98,9 +98,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         searchJob?.cancel()
         moreJob?.cancel()
         searchedQuery = query
+        history.addSearch(query)
         _state.update {
             it.copy(
-                searching = true, results = emptyList(), nextPage = null, loadingMore = false,
+                searching = true, searched = true, results = emptyList(), nextPage = null, loadingMore = false,
                 searchId = it.searchId + 1, message = null,
             )
         }
@@ -146,6 +147,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun search(query: String) {
+        setQuery(query)
+        search()
+    }
+
+    /** Volta para as sugestões. */
+    fun clearSearch() {
+        searchJob?.cancel()
+        moreJob?.cancel()
+        _state.update {
+            it.copy(query = "", searched = false, searching = false, results = emptyList(), nextPage = null, loadingMore = false)
+        }
+    }
+
     fun openShared(text: String) {
         val link = findYoutubeLink(text) ?: return
         _state.update { it.copy(tab = 0, query = link) }
@@ -163,6 +178,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (attempt > 1) _state.update { it.copy(opening = "Abrindo… tentativa $attempt") }
                 }
                 playback.playOnline(video)
+                history.add(video)
                 _state.update { it.copy(opening = null, online = video) }
             } catch (error: CancellationException) {
                 throw error
@@ -186,61 +202,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(playerOpen = false, fullscreen = false, online = null, opening = null) }
     }
 
-    fun saveOriginal(video: Video) {
-        if (library.data.value.video(video.id) != null) return
-        transfer(video.title, "Salvo na aba Salvos.") { progress ->
-            exporter.saveOriginal(video, library.file(video.id), progress)
-            // Lido ao terminar: o tom pode ter mudado durante o download.
-            val semitones = playback.now.value?.takeIf { it.id == video.id }?.semitones ?: 0
-            library.add(SavedVideo(video.id, video.title, video.uploader, video.thumbnail, semitones))
-            playback.markSaved(video.id)
-        }
-    }
+    fun save(videoId: String, title: String, thumbnail: String?, playlistId: String? = null) =
+        notify(downloads.save(videoId, title, thumbnail, playlistId))
 
-    /** Grava na galeria o vídeo que está no player, no tom atual. */
-    fun exportCurrent() {
-        val now = playback.now.value ?: return
-        val online = state.value.online
-        transfer(now.title, "Salvo na galeria, em Movies/TomCerto.") { progress ->
-            when {
-                now.saved -> exporter.exportFile(library.file(now.id), now.title, now.semitones, progress)
-                online != null && online.id == now.id -> exporter.export(online, now.semitones, progress)
-                else -> error("Abra o vídeo novamente.")
-            }
-        }
-    }
+    fun export(videoId: String, title: String, thumbnail: String?, semitones: Int) =
+        notify(downloads.export(videoId, title, thumbnail, semitones))
 
     fun delete(id: String) {
-        if (state.value.transfer != null) {
-            _state.update { it.copy(message = "Aguarde o download terminar.") }
-            return
-        }
+        downloads.removeVideo(id)
         if (playback.now.value?.saved == true) closePlayer()
         library.delete(id)
     }
 
-    fun cancelTransfer() {
-        transferJob?.cancel()
-    }
-
-    private fun transfer(title: String, done: String, block: suspend ((String, Float) -> Unit) -> Unit) {
-        if (state.value.transfer != null) {
-            _state.update { it.copy(message = "Já há um download em andamento.") }
-            return
-        }
-        _state.update { it.copy(transfer = Transfer(title), message = null) }
-        transferJob = viewModelScope.launch {
-            try {
-                block { step, progress ->
-                    _state.update { it.copy(transfer = Transfer(title, step, progress)) }
-                }
-                _state.update { it.copy(transfer = null, message = done) }
-            } catch (error: CancellationException) {
-                _state.update { it.copy(transfer = null, message = "Download cancelado.") }
-                throw error
-            } catch (error: Exception) {
-                _state.update { it.copy(transfer = null, message = "Falha no download: ${error.message}") }
-            }
-        }
-    }
+    private fun notify(message: String) = _state.update { it.copy(message = message) }
 }

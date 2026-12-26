@@ -20,7 +20,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** O que está carregado no player. [saved] é falso para vídeos tocando direto da internet. */
-data class NowPlaying(val id: String, val title: String, val saved: Boolean, val semitones: Int)
+data class NowPlaying(
+    val id: String,
+    val title: String,
+    val uploader: String,
+    val thumbnail: String?,
+    val saved: Boolean,
+    val semitones: Int,
+)
 
 /** Falha de reprodução. [refused] indica que o servidor recusou o endereço do vídeo. */
 data class PlaybackFailure(val message: String, val refused: Boolean, val positionMs: Long)
@@ -54,8 +61,10 @@ class Playback private constructor(private val context: Context) {
                 val semitones = saved?.semitones ?: 0
                 val changed = semitones != pitch.semitones
                 pitch.semitones = semitones
+                val info = mediaItem.mediaMetadata
                 _now.value = NowPlaying(
-                    mediaItem.mediaId, mediaItem.mediaMetadata.title?.toString().orEmpty(), saved != null, semitones,
+                    mediaItem.mediaId, info.title?.toString().orEmpty(), info.artist?.toString().orEmpty(),
+                    info.artworkUri?.toString(), saved != null, semitones,
                 )
                 // O início da próxima faixa já pode ter sido processado no tom anterior: reprocessa.
                 val skipped = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||

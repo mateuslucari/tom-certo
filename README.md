@@ -8,6 +8,8 @@ App Android que muda o tom de vídeos do YouTube, com reprodução em tempo real
 - **Baixar para a galeria:** grava um MP4 já no tom escolhido em `Movies/TomCerto`.
 - Playlists com avanço automático e reprodução em segundo plano.
 - Tela cheia, busca que carrega mais resultados ao rolar e recomendações na tela do player.
+- Gestos no player: arraste o vídeo para baixo para minimizar, para cima para tela cheia.
+- Sugestões na tela inicial a partir do histórico local, fila de downloads em segundo plano e letras/descrições escritas por você.
 
 Requer Android 10 ou superior.
 
@@ -30,6 +32,8 @@ Para publicar uma versão com link direto: `git tag v0.1.0 && git push origin v0
 
 ## Assinatura (recomendado)
 
+Se você já recebeu o arquivo com os três valores prontos, basta criar os secrets descritos abaixo.
+
 Sem uma chave fixa, cada build é assinado com uma chave diferente e o Android recusa atualizar
 o app instalado (seria preciso desinstalar antes). Para evitar:
 
@@ -45,7 +49,6 @@ Em **Settings > Secrets and variables > Actions**, crie `KEYSTORE_BASE64` (saíd
 
 - Vídeos em até 1080p, apenas nos formatos H.264/AAC (MP4).
 - Lives e vídeos com restrição de idade, privados ou exclusivos para membros podem não abrir.
-- Mantenha o app aberto durante downloads; o Android pode interrompê-los em segundo plano.
 - Quando o YouTube muda, a extração quebra. Atualize a versão do NewPipeExtractor em `app/build.gradle.kts`.
 
 ## Licença e avisos

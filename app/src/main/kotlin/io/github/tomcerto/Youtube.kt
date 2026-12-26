@@ -1,5 +1,6 @@
 package io.github.tomcerto
 
+import android.text.Html
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -18,6 +19,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.Description
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.Stream
@@ -46,6 +48,8 @@ data class Video(
     val audioUrl: String?,
     val quality: String,
     val related: List<SearchResult> = emptyList(),
+    val seconds: Long = 0,
+    val description: String = "",
 )
 
 data class SearchResult(
@@ -54,7 +58,14 @@ data class SearchResult(
     val uploader: String,
     val seconds: Long,
     val thumbnail: String?,
-)
+) {
+    /** Identificador do vídeo no YouTube, extraído do endereço. */
+    val videoId: String get() = VIDEO_ID.find(url)?.groupValues?.get(1) ?: url
+}
+
+private val VIDEO_ID = Regex("""(?:[?&]v=|youtu\.be/|/shorts/)([\w-]{11})""")
+
+fun watchUrl(id: String) = "https://www.youtube.com/watch?v=$id"
 
 /** Uma página de resultados; [next] é nulo quando não há mais. */
 data class SearchPage(val results: List<SearchResult>, val next: Page?)
@@ -114,6 +125,7 @@ object Youtube {
         fun result(videoUrl: String, audioUrl: String?, height: Int) = Video(
             info.id, info.name, info.uploaderName.orEmpty(), info.thumbnails.lastOrNull()?.url,
             videoUrl, audioUrl, "${height}p", info.relatedItems.toResults(),
+            info.duration, plainText(info.description),
         )
 
         // Só MP4/H.264 e M4A: podem ser juntados sem recodificar a imagem.
@@ -129,6 +141,15 @@ object Youtube {
             .maxByOrNull { it.height }
             ?: error("Nenhum formato MP4 disponível para este vídeo.")
         return result(muxed.content, null, muxed.height)
+    }
+
+    private fun plainText(description: Description?): String {
+        val content = description?.content() ?: return ""
+        return if (description.type() == Description.Type.HTML) {
+            Html.fromHtml(content, Html.FROM_HTML_MODE_LEGACY).toString().trim()
+        } else {
+            content.trim()
+        }
     }
 
     private fun bestAudio(streams: List<AudioStream>): AudioStream? {

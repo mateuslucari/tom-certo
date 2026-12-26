@@ -15,11 +15,18 @@ data class SavedVideo(
     val thumbnail: String?,
     /** Último tom usado neste vídeo. */
     val semitones: Int,
+    val description: String = "",
 )
 
 data class Playlist(val id: String, val name: String, val videoIds: List<String>)
 
-data class LibraryData(val videos: List<SavedVideo> = emptyList(), val playlists: List<Playlist> = emptyList()) {
+data class LibraryData(
+    val videos: List<SavedVideo> = emptyList(),
+    val playlists: List<Playlist> = emptyList(),
+    /** Letras e descrições escritas pelo usuário, por id de vídeo (salvo ou não). */
+    val lyrics: Map<String, String> = emptyMap(),
+    val descriptions: Map<String, String> = emptyMap(),
+) {
     fun video(id: String) = videos.firstOrNull { it.id == id }
     fun videosOf(playlist: Playlist) = playlist.videoIds.mapNotNull(::video)
 }
@@ -50,10 +57,20 @@ class Library(context: Context) {
         data.copy(videos = data.videos.map { if (it.id == id) it.copy(semitones = semitones) else it })
     }
 
-    /** Cria uma playlist, opcionalmente já com um vídeo. */
-    fun createPlaylist(name: String, videoId: String? = null) = update {
-        it.copy(playlists = it.playlists + Playlist(UUID.randomUUID().toString(), name, listOfNotNull(videoId)))
+    /** Cria uma playlist, opcionalmente já com um vídeo, e devolve o id dela. */
+    fun createPlaylist(name: String, videoId: String? = null): String {
+        val id = UUID.randomUUID().toString()
+        update { it.copy(playlists = it.playlists + Playlist(id, name, listOfNotNull(videoId))) }
+        return id
     }
+
+    /** Texto vazio apaga a letra. */
+    fun setLyrics(id: String, text: String) = update { it.copy(lyrics = it.lyrics.with(id, text)) }
+
+    fun setDescription(id: String, text: String) = update { it.copy(descriptions = it.descriptions.with(id, text)) }
+
+    private fun Map<String, String>.with(key: String, text: String) =
+        if (text.isBlank()) this - key else this + (key to text.trim())
 
     fun deletePlaylist(id: String) = update { data -> data.copy(playlists = data.playlists.filter { it.id != id }) }
 
@@ -84,10 +101,13 @@ class Library(context: Context) {
             .put("videos", JSONArray(data.videos.map {
                 JSONObject().put("id", it.id).put("title", it.title).put("uploader", it.uploader)
                     .put("thumbnail", it.thumbnail).put("semitones", it.semitones)
+                    .put("description", it.description)
             }))
             .put("playlists", JSONArray(data.playlists.map {
                 JSONObject().put("id", it.id).put("name", it.name).put("videos", JSONArray(it.videoIds))
             }))
+            .put("lyrics", JSONObject(data.lyrics))
+            .put("descriptions", JSONObject(data.descriptions))
         // Grava em um temporário para não corromper o índice se o app for encerrado no meio.
         val temporary = File(index.path + ".tmp")
         temporary.writeText(json.toString())
@@ -103,12 +123,15 @@ class Library(context: Context) {
                     SavedVideo(
                         it.getString("id"), it.getString("title"), it.optString("uploader"),
                         it.optString("thumbnail").ifEmpty { null }, it.optInt("semitones"),
+                        it.optString("description"),
                     )
                 }.filter { file(it.id).exists() },
                 playlists = json.getJSONArray("playlists").objects().map {
                     val ids = it.getJSONArray("videos")
                     Playlist(it.getString("id"), it.getString("name"), List(ids.length()) { i -> ids.getString(i) })
                 },
+                lyrics = json.optJSONObject("lyrics").strings(),
+                descriptions = json.optJSONObject("descriptions").strings(),
             )
         }.getOrElse {
             // Guarda o índice ilegível em vez de sobrescrevê-lo.
@@ -116,6 +139,9 @@ class Library(context: Context) {
             LibraryData()
         }
     }
+
+    private fun JSONObject?.strings(): Map<String, String> =
+        if (this == null) emptyMap() else keys().asSequence().associateWith { getString(it) }
 
     private fun JSONArray.objects() = List(length()) { getJSONObject(it) }
 }
