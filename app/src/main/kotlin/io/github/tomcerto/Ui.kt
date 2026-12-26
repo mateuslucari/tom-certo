@@ -236,7 +236,7 @@ private fun PlayerScreen(viewModel: MainViewModel, state: UiState, library: Libr
             modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
         )
         Text(now.title, style = MaterialTheme.typography.titleMedium)
-        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        error?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
 
         Row(
             Modifier.fillMaxWidth(),

@@ -26,7 +26,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -106,12 +105,8 @@ class Exporter(private val context: Context) {
                 val buffer = ByteArray(64 * 1024)
                 while (position < total) {
                     ensureActive()
-                    val connection = URL(url).openConnection() as HttpURLConnection
+                    val connection = openVideoConnection(url, position, position + CHUNK_BYTES - 1)
                     try {
-                        connection.connectTimeout = 15_000
-                        connection.readTimeout = 30_000
-                        connection.setRequestProperty("User-Agent", userAgentFor(url))
-                        connection.setRequestProperty("Range", "bytes=$position-${position + CHUNK_BYTES - 1}")
                         val code = connection.responseCode
                         val partial = code == HttpURLConnection.HTTP_PARTIAL
                         if (!partial && !(code == HttpURLConnection.HTTP_OK && position == 0L)) {

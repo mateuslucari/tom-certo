@@ -22,6 +22,9 @@ import kotlinx.coroutines.flow.asStateFlow
 /** O que está carregado no player. [saved] é falso para vídeos tocando direto da internet. */
 data class NowPlaying(val id: String, val title: String, val saved: Boolean, val semitones: Int)
 
+/** Falha de reprodução. [refused] indica que o servidor recusou o endereço do vídeo. */
+data class PlaybackFailure(val message: String, val refused: Boolean, val positionMs: Long)
+
 /**
  * Player único do app, compartilhado entre a tela e o serviço em segundo plano.
  * Usar somente na thread principal.
@@ -35,7 +38,7 @@ class Playback private constructor(private val context: Context) {
     private val _now = MutableStateFlow<NowPlaying?>(null)
     val now = _now.asStateFlow()
 
-    private val _error = MutableStateFlow<String?>(null)
+    private val _error = MutableStateFlow<PlaybackFailure?>(null)
     val error = _error.asStateFlow()
 
     init {
@@ -63,13 +66,21 @@ class Playback private constructor(private val context: Context) {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                _error.value = "Erro ao tocar: ${error.errorCodeName}"
+                val status = generateSequence(error.cause) { it.cause }
+                    .filterIsInstance<HttpStatusException>()
+                    .firstOrNull()
+                val detail = status?.let { " (HTTP ${it.code})" }.orEmpty()
+                _error.value = PlaybackFailure(
+                    "Erro ao tocar: ${error.errorCodeName}$detail", status != null, player.currentPosition,
+                )
             }
         })
     }
 
     /** Toca direto da internet, sem salvar. */
-    fun playOnline(video: Video) {
+    fun playOnline(video: Video, positionMs: Long = 0L) {
+        // Ao trocar de endereço o tom escolhido é mantido.
+        val previous = _now.value?.takeIf { it.id == video.id }?.semitones
         val item = MediaItem.Builder()
             .setMediaId(video.id)
             .setUri(video.videoUrl)
@@ -80,7 +91,8 @@ class Playback private constructor(private val context: Context) {
         val source = video.audioUrl?.let {
             MergingMediaSource(picture, factory.createMediaSource(MediaItem.fromUri(it)))
         } ?: picture
-        start { player.setMediaSource(source) }
+        start { player.setMediaSource(source, positionMs) }
+        previous?.let(::setSemitones)
     }
 
     /** Toca vídeos salvos, avançando para o próximo automaticamente. */

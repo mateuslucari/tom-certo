@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+private const val MAX_RENEWALS = 3
+
 data class Transfer(val title: String, val step: String = "Preparando", val progress: Float = 0f)
 
 data class UiState(
@@ -40,6 +42,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var openJob: Job? = null
     private var transferJob: Job? = null
+
+    /** Quantas vezes o endereço do vídeo atual já foi renovado. */
+    private var renewals = 0
+
+    init {
+        viewModelScope.launch {
+            playback.error.collect { failure -> if (failure?.refused == true) renew(failure.positionMs) }
+        }
+    }
+
+    /** O YouTube recusou o endereço: busca outro e continua de onde parou. */
+    private fun renew(positionMs: Long) {
+        val video = state.value.online ?: return
+        if (playback.now.value?.id != video.id || renewals >= MAX_RENEWALS) return
+        renewals++
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
+            _state.update { it.copy(opening = "Renovando o endereço do vídeo… ($renewals de $MAX_RENEWALS)") }
+            try {
+                val fresh = Youtube.load("https://www.youtube.com/watch?v=${video.id}")
+                playback.playOnline(fresh, positionMs)
+                _state.update { it.copy(opening = null, online = fresh) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(opening = null, message = "Não foi possível renovar: ${error.message}") }
+            }
+        }
+    }
 
     fun selectTab(tab: Int) = _state.update { it.copy(tab = tab, playlistId = null) }
     fun openPlaylist(id: String?) = _state.update { it.copy(playlistId = id) }
@@ -83,6 +114,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun open(link: String) {
         openJob?.cancel()
+        renewals = 0
         playback.stop()
         _state.update { it.copy(playerOpen = true, online = null, opening = "Abrindo…", message = null) }
         openJob = viewModelScope.launch {
