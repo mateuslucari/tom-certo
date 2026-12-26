@@ -31,30 +31,71 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * Baixa os streams, muda o tom do áudio e grava um MP4 em Movies/TomCerto.
- * A imagem é copiada sem recodificar.
+ * Salva o original na biblioteca do app, ou grava na galeria (Movies/TomCerto) com o tom alterado.
+ * A imagem é sempre copiada sem recodificar.
  */
 @UnstableApi
 class Exporter(private val context: Context) {
 
-    suspend fun export(video: Video, semitones: Int, onProgress: (String, Float) -> Unit) {
+    /** Baixa sem alterar o áudio e grava em [target]. */
+    suspend fun saveOriginal(video: Video, target: File, onProgress: (String, Float) -> Unit) =
+        inWorkspace { directory ->
+            val (videoFile, audioFile) = fetch(video, directory, onProgress)
+            val result = if (audioFile == null) {
+                videoFile
+            } else {
+                File(directory, "result.mp4").also { file ->
+                    transform(videoFile, audioFile, 0, file) { onProgress("Juntando áudio e vídeo", it) }
+                }
+            }
+            target.parentFile?.mkdirs()
+            if (!result.renameTo(target)) throw IOException("Não foi possível salvar o vídeo.")
+        }
+
+    /** Baixa da internet e grava na galeria no tom escolhido. */
+    suspend fun export(video: Video, semitones: Int, onProgress: (String, Float) -> Unit) =
+        inWorkspace { directory ->
+            val (videoFile, audioFile) = fetch(video, directory, onProgress)
+            toGallery(videoFile, audioFile, video.title, semitones, directory, onProgress)
+        }
+
+    /** Grava na galeria, no tom escolhido, um vídeo já salvo. */
+    suspend fun exportFile(source: File, title: String, semitones: Int, onProgress: (String, Float) -> Unit) =
+        inWorkspace { directory -> toGallery(source, null, title, semitones, directory, onProgress) }
+
+    private suspend fun inWorkspace(block: suspend (File) -> Unit) {
         val directory = File(context.cacheDir, "export").apply {
             deleteRecursively()
             mkdirs()
         }
         try {
-            val videoFile = File(directory, "video.mp4")
-            download(video.videoUrl, videoFile) { onProgress("Baixando vídeo", it) }
-            val audioFile = video.audioUrl?.let { url ->
-                File(directory, "audio.m4a").also { file -> download(url, file) { onProgress("Baixando áudio", it) } }
-            }
-            val result = File(directory, "result.mp4")
-            transform(videoFile, audioFile, semitones, result) { onProgress("Mudando o tom", it) }
-            onProgress("Salvando na galeria", 1f)
-            saveToGallery(result, fileName(video.title, semitones))
+            block(directory)
         } finally {
             directory.deleteRecursively()
         }
+    }
+
+    private suspend fun fetch(video: Video, directory: File, onProgress: (String, Float) -> Unit): Pair<File, File?> {
+        val videoFile = File(directory, "video.mp4")
+        download(video.videoUrl, videoFile) { onProgress("Baixando vídeo", it) }
+        val audioFile = video.audioUrl?.let { url ->
+            File(directory, "audio.m4a").also { file -> download(url, file) { onProgress("Baixando áudio", it) } }
+        }
+        return videoFile to audioFile
+    }
+
+    private suspend fun toGallery(
+        video: File,
+        audio: File?,
+        title: String,
+        semitones: Int,
+        directory: File,
+        onProgress: (String, Float) -> Unit,
+    ) {
+        val result = File(directory, "result.mp4")
+        transform(video, audio, semitones, result) { onProgress("Gerando o vídeo", it) }
+        onProgress("Salvando na galeria", 1f)
+        saveToGallery(result, fileName(title, semitones))
     }
 
     private suspend fun download(url: String, file: File, onProgress: (Float) -> Unit) =
@@ -111,16 +152,19 @@ class Exporter(private val context: Context) {
         onProgress: (Float) -> Unit,
     ) = withContext(Dispatchers.Main) {
         fun item(file: File) = EditedMediaItem.Builder(MediaItem.fromUri(android.net.Uri.fromFile(file)))
-        val effects = Effects(listOf(PitchAudioProcessor(semitones)), emptyList())
+        fun pitched(builder: EditedMediaItem.Builder): EditedMediaItem {
+            // No tom original o áudio passa intacto.
+            if (semitones != 0) builder.setEffects(Effects(listOf(PitchAudioProcessor(semitones)), emptyList()))
+            return builder.build()
+        }
 
         val composition = if (audio == null) {
-            val single = item(video).setEffects(effects).build()
-            Composition.Builder(EditedMediaItemSequence.withAudioAndVideoFrom(listOf(single))).build()
+            Composition.Builder(EditedMediaItemSequence.withAudioAndVideoFrom(listOf(pitched(item(video))))).build()
         } else {
             Composition.Builder(
                 EditedMediaItemSequence.withVideoFrom(listOf(item(video).build())),
-                EditedMediaItemSequence.withAudioFrom(listOf(item(audio).setEffects(effects).build())),
-            ).setTransmuxVideo(true).build()
+                EditedMediaItemSequence.withAudioFrom(listOf(pitched(item(audio)))),
+            ).setTransmuxVideo(true).setTransmuxAudio(semitones == 0).build()
         }
 
         coroutineScope {

@@ -2,11 +2,16 @@
 
 App Android que muda o tom de vídeos do YouTube, com reprodução em tempo real e download em MP4.
 
-1. No YouTube, toque em **Compartilhar** e escolha **Tom Certo** (ou cole o link no app).
-2. Ajuste o tom de -12 a +12 semitons enquanto o vídeo toca.
-3. Toque em **Baixar vídeo**. O arquivo vai para `Movies/TomCerto`.
+- Busca no YouTube (ou cole/compartilhe um link).
+- Tom de -12 a +12 semitons em tempo real.
+- **Salvar no app:** guarda o vídeo original; o tom usado em cada um fica memorizado.
+- **Baixar para a galeria:** grava um MP4 já no tom escolhido em `Movies/TomCerto`.
+- Playlists com avanço automático e reprodução em segundo plano.
 
 Requer Android 10 ou superior.
+
+**Atenção:** os vídeos salvos no app são apagados se ele for desinstalado. Configure a assinatura
+(abaixo) antes de salvar muitos vídeos, para poder atualizar sem desinstalar.
 
 ## Compilar no GitHub Actions
 
@@ -39,7 +44,7 @@ Em **Settings > Secrets and variables > Actions**, crie `KEYSTORE_BASE64` (saíd
 
 - Vídeos em até 1080p, apenas nos formatos H.264/AAC (MP4).
 - Lives e vídeos com restrição de idade, privados ou exclusivos para membros podem não abrir.
-- Deixe o app aberto durante o download; ele não continua em segundo plano.
+- Mantenha o app aberto durante downloads; o Android pode interrompê-los em segundo plano.
 - Quando o YouTube muda, a extração quebra. Atualize a versão do NewPipeExtractor em `app/build.gradle.kts`.
 
 ## Licença e avisos

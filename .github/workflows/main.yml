@@ -27,8 +27,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.13"
-
+          gradle-version: "8.14"
       - name: Restaurar a chave de assinatura (opcional)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}

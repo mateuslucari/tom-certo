@@ -1,5 +1,13 @@
 package io.github.tomcerto
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
+import org.schabi.newpipe.extractor.search.SearchInfo
+import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -27,20 +35,73 @@ fun userAgentFor(url: String): String =
     }
 
 /** Vídeo pronto para tocar. [audioUrl] é nulo quando [videoUrl] já contém o áudio. */
-data class Video(val title: String, val videoUrl: String, val audioUrl: String?, val quality: String)
+data class Video(
+    val id: String,
+    val title: String,
+    val uploader: String,
+    val thumbnail: String?,
+    val videoUrl: String,
+    val audioUrl: String?,
+    val quality: String,
+)
+
+data class SearchResult(
+    val url: String,
+    val title: String,
+    val uploader: String,
+    val seconds: Long,
+    val thumbnail: String?,
+)
 
 private val YOUTUBE_LINK = Regex("""https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/\S+""")
 
 /** O texto compartilhado pode vir com título junto do link. */
 fun findYoutubeLink(text: String): String? = YOUTUBE_LINK.find(text)?.value
 
+private const val MAX_ATTEMPTS = 8
+
 object Youtube {
     private val initialized by lazy { NewPipe.init(HttpDownloader) }
 
-    /** Bloqueante: chamar fora da thread principal. */
-    fun load(link: String): Video {
-        initialized
+    /**
+     * O YouTube às vezes pede login ("not a bot") e aceita na tentativa seguinte,
+     * então repete sozinho antes de desistir.
+     */
+    private suspend fun <T> retrying(onAttempt: (Int) -> Unit, block: () -> T): T {
+        var attempt = 1
+        while (true) {
+            onAttempt(attempt)
+            try {
+                return withContext(Dispatchers.IO) {
+                    initialized
+                    block()
+                }
+            } catch (error: SignInConfirmNotBotException) {
+                if (attempt >= MAX_ATTEMPTS) throw error
+                delay(1_000L + attempt * 500L)
+                attempt++
+            }
+        }
+    }
+
+    suspend fun search(query: String): List<SearchResult> = retrying({}) {
+        val handler = ServiceList.YouTube.searchQHFactory
+            .fromQuery(query, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "")
+        SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems
+            .filterIsInstance<StreamInfoItem>()
+            .map {
+                SearchResult(it.url, it.name, it.uploaderName.orEmpty(), it.duration, it.thumbnails.lastOrNull()?.url)
+            }
+    }
+
+    suspend fun load(link: String, onAttempt: (Int) -> Unit = {}): Video = retrying(onAttempt) { extract(link) }
+
+    private fun extract(link: String): Video {
         val info = StreamInfo.getInfo(link)
+        fun result(videoUrl: String, audioUrl: String?, height: Int) = Video(
+            info.id, info.name, info.uploaderName.orEmpty(), info.thumbnails.lastOrNull()?.url,
+            videoUrl, audioUrl, "${height}p",
+        )
 
         // Só MP4/H.264 e M4A: podem ser juntados sem recodificar a imagem.
         val video = info.videoOnlyStreams
@@ -48,15 +109,13 @@ object Youtube {
             .filter { it.height <= 1080 }
             .maxByOrNull { it.height }
         val audio = bestAudio(info.audioStreams)
-        if (video != null && audio != null) {
-            return Video(info.name, video.content, audio.content, "${video.height}p")
-        }
+        if (video != null && audio != null) return result(video.content, audio.content, video.height)
 
         val muxed = info.videoStreams
             .filter { it.usable() && it.format == MediaFormat.MPEG_4 }
             .maxByOrNull { it.height }
             ?: error("Nenhum formato MP4 disponível para este vídeo.")
-        return Video(info.name, muxed.content, null, "${muxed.height}p")
+        return result(muxed.content, null, muxed.height)
     }
 
     private fun bestAudio(streams: List<AudioStream>): AudioStream? {
