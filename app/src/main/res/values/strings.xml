@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Tom Certo</string>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar" />
+</resources>
