@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.schabi.newpipe.extractor.Page
 
 private const val MAX_RENEWALS = 3
 
@@ -18,10 +19,15 @@ data class Transfer(val title: String, val step: String = "Preparando", val prog
 data class UiState(
     val tab: Int = 0,
     val playerOpen: Boolean = false,
+    val fullscreen: Boolean = false,
     val playlistId: String? = null,
     val query: String = "",
     val searching: Boolean = false,
     val results: List<SearchResult> = emptyList(),
+    val nextPage: Page? = null,
+    val loadingMore: Boolean = false,
+    /** Muda a cada busca nova, para a lista voltar ao topo. */
+    val searchId: Int = 0,
     /** Texto exibido enquanto um vídeo está sendo aberto. */
     val opening: String? = null,
     /** Vídeo da internet que está no player. */
@@ -40,6 +46,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val state = _state.asStateFlow()
 
     private var searchJob: Job? = null
+    private var moreJob: Job? = null
+    private var searchedQuery = ""
     private var openJob: Job? = null
     private var transferJob: Job? = null
 
@@ -74,7 +82,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: Int) = _state.update { it.copy(tab = tab, playlistId = null) }
     fun openPlaylist(id: String?) = _state.update { it.copy(playlistId = id) }
-    fun showPlayer(show: Boolean) = _state.update { it.copy(playerOpen = show) }
+    fun showPlayer(show: Boolean) = _state.update { it.copy(playerOpen = show, fullscreen = false) }
+    fun setFullscreen(on: Boolean) = _state.update { it.copy(fullscreen = on) }
     fun setQuery(query: String) = _state.update { it.copy(query = query) }
     fun clearMessage() = _state.update { it.copy(message = null) }
 
@@ -87,21 +96,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         searchJob?.cancel()
-        _state.update { it.copy(searching = true, results = emptyList(), message = null) }
+        moreJob?.cancel()
+        searchedQuery = query
+        _state.update {
+            it.copy(
+                searching = true, results = emptyList(), nextPage = null, loadingMore = false,
+                searchId = it.searchId + 1, message = null,
+            )
+        }
         searchJob = viewModelScope.launch {
             try {
-                val results = Youtube.search(query)
+                val page = Youtube.search(query)
                 _state.update {
                     it.copy(
                         searching = false,
-                        results = results,
-                        message = if (results.isEmpty()) "Nenhum vídeo encontrado." else null,
+                        results = page.results.distinctBy(SearchResult::url),
+                        nextPage = page.next,
+                        message = if (page.results.isEmpty()) "Nenhum vídeo encontrado." else null,
                     )
                 }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 _state.update { it.copy(searching = false, message = "Falha na busca: ${error.message}") }
+            }
+        }
+    }
+
+    /** Busca a próxima página, chamada quando a lista chega perto do fim. */
+    fun loadMore() {
+        val next = state.value.nextPage ?: return
+        if (state.value.loadingMore || state.value.searching) return
+        _state.update { it.copy(loadingMore = true) }
+        moreJob = viewModelScope.launch {
+            try {
+                val page = Youtube.search(searchedQuery, next)
+                _state.update {
+                    it.copy(
+                        loadingMore = false,
+                        results = (it.results + page.results).distinctBy(SearchResult::url),
+                        nextPage = page.next,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(loadingMore = false, message = "Falha ao carregar mais: ${error.message}") }
             }
         }
     }
@@ -116,7 +156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         openJob?.cancel()
         renewals = 0
         playback.stop()
-        _state.update { it.copy(playerOpen = true, online = null, opening = "Abrindo…", message = null) }
+        _state.update { it.copy(playerOpen = true, fullscreen = false, online = null, opening = "Abrindo…", message = null) }
         openJob = viewModelScope.launch {
             try {
                 val video = Youtube.load(link) { attempt ->
@@ -128,7 +168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw error
             } catch (error: Exception) {
                 _state.update {
-                    it.copy(opening = null, playerOpen = false, message = "Não foi possível abrir: ${error.message}")
+                    it.copy(opening = null, playerOpen = false, fullscreen = false, message = "Não foi possível abrir: ${error.message}")
                 }
             }
         }
@@ -143,7 +183,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun closePlayer() {
         openJob?.cancel()
         playback.stop()
-        _state.update { it.copy(playerOpen = false, online = null, opening = null) }
+        _state.update { it.copy(playerOpen = false, fullscreen = false, online = null, opening = null) }
     }
 
     fun saveOriginal(video: Video) {

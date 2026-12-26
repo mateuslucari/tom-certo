@@ -38,6 +38,11 @@ class Playback private constructor(private val context: Context) {
     private val _now = MutableStateFlow<NowPlaying?>(null)
     val now = _now.asStateFlow()
 
+    private val _queue = MutableStateFlow<List<SavedVideo>>(emptyList())
+
+    /** Vídeos salvos na fila atual; vazio ao tocar direto da internet. */
+    val queue = _queue.asStateFlow()
+
     private val _error = MutableStateFlow<PlaybackFailure?>(null)
     val error = _error.asStateFlow()
 
@@ -105,6 +110,7 @@ class Playback private constructor(private val context: Context) {
                 .build()
         }
         start { player.setMediaItems(items, index, 0L) }
+        _queue.value = videos
     }
 
     fun setSemitones(value: Int) {
@@ -121,10 +127,17 @@ class Playback private constructor(private val context: Context) {
         if (current.id == id) _now.value = current.copy(saved = true)
     }
 
+    /** Pula para outro vídeo da fila. */
+    fun playAt(index: Int) {
+        player.seekToDefaultPosition(index)
+        player.play()
+    }
+
     fun stop() {
         player.stop()
         player.clearMediaItems()
         _now.value = null
+        _queue.value = emptyList()
         _error.value = null
     }
 

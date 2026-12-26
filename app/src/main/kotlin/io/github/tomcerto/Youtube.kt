@@ -8,7 +8,9 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.search.SearchInfo
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.InfoItem
 import org.schabi.newpipe.extractor.MediaFormat
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
@@ -43,6 +45,7 @@ data class Video(
     val videoUrl: String,
     val audioUrl: String?,
     val quality: String,
+    val related: List<SearchResult> = emptyList(),
 )
 
 data class SearchResult(
@@ -52,6 +55,13 @@ data class SearchResult(
     val seconds: Long,
     val thumbnail: String?,
 )
+
+/** Uma página de resultados; [next] é nulo quando não há mais. */
+data class SearchPage(val results: List<SearchResult>, val next: Page?)
+
+private fun List<InfoItem>.toResults() = filterIsInstance<StreamInfoItem>().map {
+    SearchResult(it.url, it.name, it.uploaderName.orEmpty(), it.duration, it.thumbnails.lastOrNull()?.url)
+}
 
 private val YOUTUBE_LINK = Regex("""https?://(?:[\w-]+\.)?(?:youtube\.com|youtu\.be)/\S+""")
 
@@ -84,14 +94,17 @@ object Youtube {
         }
     }
 
-    suspend fun search(query: String): List<SearchResult> = retrying({}) {
+    /** Primeira página quando [page] é nulo; depois, passe o [SearchPage.next] anterior. */
+    suspend fun search(query: String, page: Page? = null): SearchPage = retrying({}) {
         val handler = ServiceList.YouTube.searchQHFactory
             .fromQuery(query, listOf(YoutubeSearchQueryHandlerFactory.VIDEOS), "")
-        SearchInfo.getInfo(ServiceList.YouTube, handler).relatedItems
-            .filterIsInstance<StreamInfoItem>()
-            .map {
-                SearchResult(it.url, it.name, it.uploaderName.orEmpty(), it.duration, it.thumbnails.lastOrNull()?.url)
-            }
+        if (page == null) {
+            val info = SearchInfo.getInfo(ServiceList.YouTube, handler)
+            SearchPage(info.relatedItems.toResults(), info.nextPage?.takeIf { Page.isValid(it) })
+        } else {
+            val more = SearchInfo.getMoreItems(ServiceList.YouTube, handler, page)
+            SearchPage(more.items.toResults(), more.nextPage?.takeIf { Page.isValid(it) })
+        }
     }
 
     suspend fun load(link: String, onAttempt: (Int) -> Unit = {}): Video = retrying(onAttempt) { extract(link) }
@@ -100,7 +113,7 @@ object Youtube {
         val info = StreamInfo.getInfo(link)
         fun result(videoUrl: String, audioUrl: String?, height: Int) = Video(
             info.id, info.name, info.uploaderName.orEmpty(), info.thumbnails.lastOrNull()?.url,
-            videoUrl, audioUrl, "${height}p",
+            videoUrl, audioUrl, "${height}p", info.relatedItems.toResults(),
         )
 
         // Só MP4/H.264 e M4A: podem ser juntados sem recodificar a imagem.

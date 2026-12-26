@@ -7,6 +7,7 @@ App Android que muda o tom de vídeos do YouTube, com reprodução em tempo real
 - **Salvar no app:** guarda o vídeo original; o tom usado em cada um fica memorizado.
 - **Baixar para a galeria:** grava um MP4 já no tom escolhido em `Movies/TomCerto`.
 - Playlists com avanço automático e reprodução em segundo plano.
+- Tela cheia, busca que carrega mais resultados ao rolar e recomendações na tela do player.
 
 Requer Android 10 ou superior.
 
