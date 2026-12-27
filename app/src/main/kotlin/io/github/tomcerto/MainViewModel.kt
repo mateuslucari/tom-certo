@@ -1,6 +1,8 @@
 package io.github.tomcerto
 
 import android.app.Application
+import android.net.Uri
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
@@ -50,10 +52,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var searchedQuery = ""
     private var openJob: Job? = null
 
+    /** Vídeos já tocados nesta sequência, para não repetir. */
+    private var played = mutableSetOf<String>()
+
     /** Quantas vezes o endereço do vídeo atual já foi renovado. */
     private var renewals = 0
 
     init {
+        viewModelScope.launch { playback.ended.collect { playNext() } }
         viewModelScope.launch {
             playback.error.collect { failure -> if (failure?.refused == true) renew(failure.positionMs) }
         }
@@ -76,6 +82,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw error
             } catch (error: Exception) {
                 _state.update { it.copy(opening = null, message = "Não foi possível renovar: ${error.message}") }
+            }
+        }
+    }
+
+    /** Terminou um vídeo da internet: segue para um recomendado ainda não tocado. */
+    private fun playNext() {
+        val current = state.value.online ?: return
+        if (playback.now.value?.id != current.id) return
+        val options = current.related.filter { it.videoId !in played }
+        val next = if (playback.mode.value == PlayMode.SHUFFLE) options.randomOrNull() else options.firstOrNull()
+        if (next == null) return
+        played += next.videoId
+        renewals = 0
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
+            // Com a tela apagada, segura o processador enquanto o próximo é buscado.
+            val lock = getApplication<Application>().getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tomcerto:next")
+            lock.acquire(60_000L)
+            try {
+                _state.update { it.copy(opening = "A seguir: ${next.title}") }
+                val video = Youtube.load(next.url)
+                playback.playOnline(video)
+                history.add(video)
+                _state.update { it.copy(opening = null, online = video) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _state.update { it.copy(opening = null, message = "Não foi possível abrir o próximo: ${error.message}") }
+            } finally {
+                if (lock.isHeld) lock.release()
             }
         }
     }
@@ -179,6 +216,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 playback.playOnline(video)
                 history.add(video)
+                played = mutableSetOf(video.id)
                 _state.update { it.copy(opening = null, online = video) }
             } catch (error: CancellationException) {
                 throw error
@@ -190,11 +228,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun playSaved(videos: List<SavedVideo>, index: Int) {
+    fun playSaved(videos: List<SavedVideo>, index: Int) = playTracks(videos.map(::track), index)
+
+    fun playTracks(tracks: List<Track>, index: Int) {
+        if (tracks.isEmpty()) return
         openJob?.cancel()
-        playback.playSaved(videos, index)
+        playback.playQueue(tracks, index)
         _state.update { it.copy(playerOpen = true, online = null, opening = null, message = null) }
     }
+
+    /** Toca a lista inteira, em ordem ou sorteada. */
+    fun playAll(tracks: List<Track>, shuffle: Boolean) {
+        if (tracks.isEmpty()) return
+        val mode = playback.mode.value
+        if (shuffle) {
+            playback.setMode(PlayMode.SHUFFLE)
+        } else if (mode == PlayMode.SHUFFLE || mode == PlayMode.REPEAT_ONE) {
+            playback.setMode(PlayMode.SEQUENCE)
+        }
+        playTracks(tracks, if (shuffle) tracks.indices.random() else 0)
+    }
+
+    fun track(video: SavedVideo) = Track(
+        video.id, video.title, video.uploader, video.thumbnail,
+        Uri.fromFile(library.file(video.id)), video.audioOnly,
+    )
 
     fun closePlayer() {
         openJob?.cancel()
@@ -202,11 +260,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(playerOpen = false, fullscreen = false, online = null, opening = null) }
     }
 
-    fun save(videoId: String, title: String, thumbnail: String?, playlistId: String? = null) =
-        notify(downloads.save(videoId, title, thumbnail, playlistId))
+    fun save(videoId: String, title: String, thumbnail: String?, audioOnly: Boolean = false, playlistId: String? = null) =
+        notify(downloads.save(videoId, title, thumbnail, audioOnly, playlistId))
 
-    fun export(videoId: String, title: String, thumbnail: String?, semitones: Int) =
-        notify(downloads.export(videoId, title, thumbnail, semitones))
+    fun export(
+        videoId: String,
+        title: String,
+        thumbnail: String?,
+        semitones: Int,
+        audioOnly: Boolean,
+        source: String? = null,
+    ) = notify(downloads.export(videoId, title, thumbnail, semitones, audioOnly, source))
 
     fun delete(id: String) {
         downloads.removeVideo(id)

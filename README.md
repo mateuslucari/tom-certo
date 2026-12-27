@@ -9,6 +9,7 @@ App Android que muda o tom de vídeos do YouTube, com reprodução em tempo real
 - Playlists com avanço automático e reprodução em segundo plano.
 - Tela cheia, busca que carrega mais resultados ao rolar e recomendações na tela do player.
 - Gestos no player: arraste o vídeo para baixo para minimizar, para cima para tela cheia.
+- Modos de reprodução (sequência, aleatório, repetir), salvar ou baixar só a música e tocar arquivos de uma pasta do celular.
 - Sugestões na tela inicial a partir do histórico local, fila de downloads em segundo plano e letras/descrições escritas por você.
 
 Requer Android 10 ou superior.

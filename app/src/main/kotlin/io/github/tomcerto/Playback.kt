@@ -16,7 +16,10 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.source.ShuffleOrder.DefaultShuffleOrder
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /** O que está carregado no player. [saved] é falso para vídeos tocando direto da internet. */
@@ -27,7 +30,27 @@ data class NowPlaying(
     val thumbnail: String?,
     val saved: Boolean,
     val semitones: Int,
+    val audioOnly: Boolean = false,
+    /** Arquivo de uma pasta do celular. */
+    val device: Boolean = false,
 )
+
+/** Um item da fila: vídeo salvo ou arquivo do celular. */
+data class Track(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val thumbnail: String?,
+    val uri: Uri,
+    val audioOnly: Boolean,
+)
+
+enum class PlayMode(val label: String) {
+    SEQUENCE("Sequência"),
+    SHUFFLE("Aleatório"),
+    REPEAT_ONE("Repetir esta"),
+    REPEAT_ALL("Repetir lista"),
+}
 
 /** Falha de reprodução. [refused] indica que o servidor recusou o endereço do vídeo. */
 data class PlaybackFailure(val message: String, val refused: Boolean, val positionMs: Long)
@@ -45,9 +68,20 @@ class Playback private constructor(private val context: Context) {
     private val _now = MutableStateFlow<NowPlaying?>(null)
     val now = _now.asStateFlow()
 
-    private val _queue = MutableStateFlow<List<SavedVideo>>(emptyList())
+    private val preferences = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
+    private val _mode = MutableStateFlow(
+        PlayMode.entries.firstOrNull { it.name == preferences.getString("mode", null) } ?: PlayMode.SEQUENCE,
+    )
+    val mode = _mode.asStateFlow()
 
-    /** Vídeos salvos na fila atual; vazio ao tocar direto da internet. */
+    private val _ended = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** Um vídeo da internet terminou e o modo pede o próximo. */
+    val ended = _ended.asSharedFlow()
+
+    private val _queue = MutableStateFlow<List<Track>>(emptyList())
+
+    /** Itens da fila atual; vazio ao tocar direto da internet. */
     val queue = _queue.asStateFlow()
 
     private val _error = MutableStateFlow<PlaybackFailure?>(null)
@@ -58,18 +92,25 @@ class Playback private constructor(private val context: Context) {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 if (mediaItem == null) return
                 val saved = library.data.value.video(mediaItem.mediaId)
-                val semitones = saved?.semitones ?: 0
+                val track = _queue.value.firstOrNull { it.id == mediaItem.mediaId }
+                val semitones = saved?.semitones ?: library.data.value.tones[mediaItem.mediaId] ?: 0
                 val changed = semitones != pitch.semitones
                 pitch.semitones = semitones
                 val info = mediaItem.mediaMetadata
                 _now.value = NowPlaying(
                     mediaItem.mediaId, info.title?.toString().orEmpty(), info.artist?.toString().orEmpty(),
                     info.artworkUri?.toString(), saved != null, semitones,
+                    track?.audioOnly == true, mediaItem.mediaId.startsWith("content:"),
                 )
                 // O início da próxima faixa já pode ter sido processado no tom anterior: reprocessa.
                 val skipped = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
                 if (changed && skipped) player.seekTo(player.currentPosition)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val advance = _mode.value == PlayMode.SEQUENCE || _mode.value == PlayMode.SHUFFLE
+                if (playbackState == Player.STATE_ENDED && advance && _queue.value.isEmpty()) _ended.tryEmit(Unit)
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -109,17 +150,45 @@ class Playback private constructor(private val context: Context) {
         previous?.let(::setSemitones)
     }
 
-    /** Toca vídeos salvos, avançando para o próximo automaticamente. */
-    fun playSaved(videos: List<SavedVideo>, index: Int) {
-        val items = videos.map {
+    /** Toca uma fila de vídeos salvos ou arquivos do celular, avançando automaticamente. */
+    fun playQueue(tracks: List<Track>, index: Int) {
+        if (tracks.isEmpty()) return
+        val items = tracks.map {
             MediaItem.Builder()
                 .setMediaId(it.id)
-                .setUri(Uri.fromFile(library.file(it.id)))
-                .setMediaMetadata(metadata(it.title, it.uploader, it.thumbnail))
+                .setUri(it.uri)
+                .setMediaMetadata(metadata(it.title, it.artist, it.thumbnail))
                 .build()
         }
-        start { player.setMediaItems(items, index, 0L) }
-        _queue.value = videos
+        start {
+            // Antes dos itens: o aviso de troca de faixa consulta a fila.
+            _queue.value = tracks
+            player.setMediaItems(items, index, 0L)
+        }
+    }
+
+    fun setMode(mode: PlayMode) {
+        _mode.value = mode
+        preferences.edit().putString("mode", mode.name).apply()
+        applyMode()
+    }
+
+    private fun applyMode() {
+        val queued = _queue.value.isNotEmpty()
+        val mode = _mode.value
+        player.repeatMode = when {
+            mode == PlayMode.REPEAT_ONE -> Player.REPEAT_MODE_ONE
+            mode == PlayMode.REPEAT_ALL -> if (queued) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        val shuffle = queued && mode == PlayMode.SHUFFLE
+        if (shuffle && player.mediaItemCount > 0) {
+            // A faixa atual abre a ordem sorteada, para que todas as outras ainda toquem.
+            val current = player.currentMediaItemIndex
+            val others = (0 until player.mediaItemCount).filter { it != current }.shuffled()
+            player.setShuffleOrder(DefaultShuffleOrder((listOf(current) + others).toIntArray(), System.nanoTime()))
+        }
+        player.shuffleModeEnabled = shuffle
     }
 
     fun setSemitones(value: Int) {
@@ -127,6 +196,7 @@ class Playback private constructor(private val context: Context) {
         val semitones = value.coerceIn(-12, 12)
         pitch.semitones = semitones
         if (current.saved) library.setSemitones(current.id, semitones)
+        if (current.device) library.setTone(current.id, semitones)
         _now.value = current.copy(semitones = semitones)
     }
 
@@ -153,6 +223,7 @@ class Playback private constructor(private val context: Context) {
     private fun start(load: () -> Unit) {
         stop()
         load()
+        applyMode()
         player.prepare()
         player.play()
     }

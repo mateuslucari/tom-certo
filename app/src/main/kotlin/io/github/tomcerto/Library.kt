@@ -16,6 +16,8 @@ data class SavedVideo(
     /** Último tom usado neste vídeo. */
     val semitones: Int,
     val description: String = "",
+    /** Só a música: o arquivo é um .m4a sem imagem. */
+    val audioOnly: Boolean = false,
 )
 
 data class Playlist(val id: String, val name: String, val videoIds: List<String>)
@@ -26,6 +28,10 @@ data class LibraryData(
     /** Letras e descrições escritas pelo usuário, por id de vídeo (salvo ou não). */
     val lyrics: Map<String, String> = emptyMap(),
     val descriptions: Map<String, String> = emptyMap(),
+    /** Tom escolhido para cada arquivo de pasta do celular. */
+    val tones: Map<String, Int> = emptyMap(),
+    /** Pasta de músicas escolhida pelo usuário. */
+    val folder: String? = null,
 ) {
     fun video(id: String) = videos.firstOrNull { it.id == id }
     fun videosOf(playlist: Playlist) = playlist.videoIds.mapNotNull(::video)
@@ -39,7 +45,16 @@ class Library(context: Context) {
     private val _data = MutableStateFlow(read())
     val data = _data.asStateFlow()
 
-    fun file(id: String) = File(directory, "$id.mp4")
+    fun file(id: String, audioOnly: Boolean) = File(directory, if (audioOnly) "$id.m4a" else "$id.mp4")
+
+    /** Arquivo de um vídeo já salvo, de qualquer um dos dois formatos. */
+    fun file(id: String) = file(id, File(directory, "$id.m4a").exists())
+
+    fun setTone(id: String, semitones: Int) = update {
+        it.copy(tones = if (semitones == 0) it.tones - id else it.tones + (id to semitones))
+    }
+
+    fun setFolder(uri: String) = update { it.copy(folder = uri) }
 
     fun add(video: SavedVideo) = update { it.copy(videos = listOf(video) + it.videos.filter { v -> v.id != video.id }) }
 
@@ -101,13 +116,15 @@ class Library(context: Context) {
             .put("videos", JSONArray(data.videos.map {
                 JSONObject().put("id", it.id).put("title", it.title).put("uploader", it.uploader)
                     .put("thumbnail", it.thumbnail).put("semitones", it.semitones)
-                    .put("description", it.description)
+                    .put("description", it.description).put("audioOnly", it.audioOnly)
             }))
             .put("playlists", JSONArray(data.playlists.map {
                 JSONObject().put("id", it.id).put("name", it.name).put("videos", JSONArray(it.videoIds))
             }))
             .put("lyrics", JSONObject(data.lyrics))
             .put("descriptions", JSONObject(data.descriptions))
+            .put("tones", JSONObject(data.tones))
+            .put("folder", data.folder)
         // Grava em um temporário para não corromper o índice se o app for encerrado no meio.
         val temporary = File(index.path + ".tmp")
         temporary.writeText(json.toString())
@@ -123,7 +140,7 @@ class Library(context: Context) {
                     SavedVideo(
                         it.getString("id"), it.getString("title"), it.optString("uploader"),
                         it.optString("thumbnail").ifEmpty { null }, it.optInt("semitones"),
-                        it.optString("description"),
+                        it.optString("description"), it.optBoolean("audioOnly"),
                     )
                 }.filter { file(it.id).exists() },
                 playlists = json.getJSONArray("playlists").objects().map {
@@ -132,6 +149,8 @@ class Library(context: Context) {
                 },
                 lyrics = json.optJSONObject("lyrics").strings(),
                 descriptions = json.optJSONObject("descriptions").strings(),
+                tones = json.optJSONObject("tones").strings().mapValues { it.value.toIntOrNull() ?: 0 },
+                folder = json.optString("folder").ifEmpty { null },
             )
         }.getOrElse {
             // Guarda o índice ilegível em vez de sobrescrevê-lo.

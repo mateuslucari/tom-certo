@@ -81,6 +81,8 @@ private fun Video(
     onControls: (Boolean) -> Unit = {},
 ) {
     val queue by viewModel.playback.queue.collectAsStateWithLifecycle()
+    val now by viewModel.playback.now.collectAsStateWithLifecycle()
+    val audioOnly = now?.audioOnly == true
     AndroidView(
         factory = { context ->
             (LayoutInflater.from(context).inflate(R.layout.player_view, null) as PlayerView).apply {
@@ -99,10 +101,24 @@ private fun Video(
         update = {
             it.setShowPreviousButton(queue.size > 1)
             it.setShowNextButton(queue.size > 1)
+            // Sem imagem, deixa a capa desenhada atrás aparecer.
+            it.setShutterBackgroundColor(if (audioOnly) 0 else android.graphics.Color.BLACK)
         },
         onRelease = { it.player = null },
         modifier = modifier,
     )
+}
+
+/** Capa mostrada quando há só a música. */
+@Composable
+private fun Artwork(thumbnail: String?, modifier: Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        if (thumbnail == null) {
+            Text("♪", color = Color.White, style = MaterialTheme.typography.displayLarge)
+        } else {
+            Thumbnail(thumbnail, Modifier.fillMaxSize())
+        }
+    }
 }
 
 @UnstableApi
@@ -137,6 +153,7 @@ fun FullscreenPlayer(viewModel: MainViewModel, now: NowPlaying?) {
             onRelease = { if (it > threshold) viewModel.setFullscreen(false) },
         ),
     ) {
+        if (now?.audioOnly == true) Artwork(now.thumbnail, Modifier.fillMaxSize())
         Video(viewModel, true, Modifier.fillMaxSize()) { controls = it }
         if (controls && now != null) {
             Surface(
@@ -186,6 +203,7 @@ fun PlayerScreen(viewModel: MainViewModel, state: UiState, now: NowPlaying?) {
                 // O vídeo fica fixo no topo enquanto o restante rola.
                 Box(Modifier.fillMaxWidth().background(Color.Black).statusBarsPadding()) {
                     Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f), contentAlignment = Alignment.Center) {
+                        if (now?.audioOnly == true) Artwork(now.thumbnail, Modifier.fillMaxSize())
                         if (now != null) Video(viewModel, false, Modifier.fillMaxSize()) { controls = it }
                         if (state.opening != null) CircularProgressIndicator()
                         if (controls || now == null) {
@@ -224,7 +242,7 @@ fun PlayerScreen(viewModel: MainViewModel, state: UiState, now: NowPlaying?) {
                         itemsIndexed(queue) { index, video ->
                             VideoRow(
                                 title = video.title,
-                                detail = video.uploader,
+                                detail = video.artist,
                                 thumbnail = video.thumbnail,
                                 selected = video.id == now?.id,
                                 onClick = { viewModel.playback.playAt(index) },
@@ -276,6 +294,9 @@ private fun Details(
     var choosing by remember { mutableStateOf(false) }
     var editingLyrics by remember { mutableStateOf(false) }
     var editingDescription by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    val mode by viewModel.playback.mode.collectAsStateWithLifecycle()
     val written = library.descriptions[now.id]
     val description = written ?: original
     val lyrics = library.lyrics[now.id]
@@ -289,7 +310,8 @@ private fun Details(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                "${now.uploader} · ${if (expanded) "mostrar menos" else "ver descrição"}",
+                listOf(now.uploader, if (expanded) "mostrar menos" else "ver descrição")
+                    .filter { it.isNotEmpty() }.joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -311,13 +333,27 @@ private fun Details(
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Action(if (now.saved) R.drawable.ic_saved else R.drawable.ic_save, if (now.saved) "Salvo" else "Salvar") {
-                viewModel.save(now.id, now.title, now.thumbnail)
+            ModeChip(mode) { viewModel.playback.setMode(it) }
+            if (!now.device) {
+                Box {
+                    Action(if (now.saved) R.drawable.ic_saved else R.drawable.ic_save, if (now.saved) "Salvo" else "Salvar") {
+                        if (!now.saved) saving = true
+                    }
+                    DropdownMenu(expanded = saving, onDismissRequest = { saving = false }) {
+                        listOf("Vídeo" to false, "Só a música" to true).forEach { (label, audioOnly) ->
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                onClick = {
+                                    saving = false
+                                    viewModel.save(now.id, now.title, now.thumbnail, audioOnly)
+                                },
+                            )
+                        }
+                    }
+                }
             }
-            Action(R.drawable.ic_download, if (now.semitones == 0) "Baixar" else "Baixar ${tone(now.semitones)}") {
-                viewModel.export(now.id, now.title, now.thumbnail, now.semitones)
-            }
-            Action(R.drawable.ic_playlist_add, "Playlist") { choosing = true }
+            Action(R.drawable.ic_download, "Baixar") { downloading = true }
+            if (!now.device) Action(R.drawable.ic_playlist_add, "Playlist") { choosing = true }
             Action(R.drawable.ic_lyrics, if (lyrics == null) "Adicionar letra" else "Editar letra") {
                 editingLyrics = true
             }
@@ -351,6 +387,12 @@ private fun Details(
         }
     }
 
+    if (downloading) {
+        DownloadDialog(now.semitones, now.audioOnly, { downloading = false }) { semitones, audioOnly ->
+            val source = if (now.device) now.id else null
+            viewModel.export(now.id, now.title, now.thumbnail, semitones, audioOnly, source)
+        }
+    }
     if (choosing) {
         PlaylistDialog(viewModel, now.id, now.title, now.thumbnail) { choosing = false }
     }

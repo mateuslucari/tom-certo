@@ -132,28 +132,30 @@ fun Menu(options: kotlin.collections.List<Pair<String, () -> Unit>>) {
 @Composable
 fun ResultMenu(viewModel: MainViewModel, result: SearchResult) {
     var choosingPlaylist by remember { mutableStateOf(false) }
-    var choosingTone by remember { mutableStateOf(false) }
+    var downloading by remember { mutableStateOf(false) }
     Menu(
         listOf(
-            "Salvar no app" to { viewModel.save(result.videoId, result.title, result.thumbnail) },
-            "Baixar para a galeria" to { choosingTone = true },
+            "Salvar vídeo no app" to { viewModel.save(result.videoId, result.title, result.thumbnail) },
+            "Salvar só a música no app" to {
+                viewModel.save(result.videoId, result.title, result.thumbnail, audioOnly = true)
+            },
+            "Baixar para o celular" to { downloading = true },
             "Adicionar à playlist" to { choosingPlaylist = true },
         ),
     )
     if (choosingPlaylist) {
         PlaylistDialog(viewModel, result.videoId, result.title, result.thumbnail) { choosingPlaylist = false }
     }
-    if (choosingTone) {
-        ToneDialog(
-            onDismiss = { choosingTone = false },
-            onConfirm = { viewModel.export(result.videoId, result.title, result.thumbnail, it) },
-        )
+    if (downloading) {
+        DownloadDialog(onDismiss = { downloading = false }) { semitones, audioOnly ->
+            viewModel.export(result.videoId, result.title, result.thumbnail, semitones, audioOnly)
+        }
     }
 }
 
 /**
- * Escolhe ou cria uma playlist. Vídeos ainda não salvos entram na fila de download antes.
- * Com [videoId] nulo, apenas cria.
+ * Marca e desmarca várias playlists sem fechar; também cria novas.
+ * Vídeos ainda não salvos entram na fila de download. Com [videoId] nulo, apenas cria.
  */
 @Composable
 fun PlaylistDialog(
@@ -164,67 +166,141 @@ fun PlaylistDialog(
     onDismiss: () -> Unit,
 ) {
     val data by viewModel.library.data.collectAsState()
+    val tasks by viewModel.downloads.tasks.collectAsState()
     var name by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("") }
+    var audioOnly by remember { mutableStateOf(false) }
+    val saved = videoId != null && data.video(videoId) != null
+    val pending = tasks.firstOrNull { it.active && !it.toGallery && it.videoId == videoId }
+
+    fun toggle(playlistId: String, checked: Boolean) {
+        val id = videoId ?: return
+        if (checked) {
+            viewModel.save(id, title, thumbnail, audioOnly, playlistId)
+        } else if (saved) {
+            viewModel.library.removeFromPlaylist(playlistId, id)
+        } else {
+            viewModel.downloads.unqueuePlaylist(id, playlistId)
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (videoId == null) "Nova playlist" else "Adicionar à playlist") },
+        title = { Text(if (videoId == null) "Nova playlist" else "Adicionar às playlists") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column {
                 if (videoId != null) {
-                    data.playlists.forEach { playlist ->
-                        val added = videoId in playlist.videoIds
-                        TextButton(
-                            onClick = {
-                                viewModel.save(videoId, title, thumbnail, playlist.id)
-                                onDismiss()
-                            },
-                            enabled = !added,
-                        ) { Text(if (added) "✓ ${playlist.name}" else playlist.name) }
+                    if (!saved && pending == null) {
+                        Text("Salvar no app como:", style = MaterialTheme.typography.bodySmall)
+                        FormatChips(audioOnly) { audioOnly = it }
                     }
-                    if (data.video(videoId) == null) {
-                        Text(
-                            "O vídeo será salvo no app para entrar na playlist.",
-                            style = MaterialTheme.typography.bodySmall,
+                    if (data.playlists.isNotEmpty()) {
+                        OutlinedTextField(
+                            filter,
+                            { filter = it },
+                            placeholder = { Text("Pesquisar playlist") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
+                    Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState())) {
+                        data.playlists.filter { it.name.contains(filter.trim(), ignoreCase = true) }.forEach { playlist ->
+                            val checked = if (saved) {
+                                videoId in playlist.videoIds
+                            } else {
+                                playlist.id in pending?.playlistIds.orEmpty()
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().clickable { toggle(playlist.id, !checked) },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked, onCheckedChange = { toggle(playlist.id, it) })
+                                Text(playlist.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
                 }
-                OutlinedTextField(name, { name = it }, label = { Text("Nome da nova playlist") }, singleLine = true)
+                OutlinedTextField(
+                    name,
+                    { name = it },
+                    label = { Text("Nome da nova playlist") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+                TextButton(
+                    onClick = {
+                        val id = viewModel.library.createPlaylist(name.trim())
+                        name = ""
+                        filter = ""
+                        if (videoId == null) onDismiss() else toggle(id, true)
+                    },
+                    enabled = name.isNotBlank(),
+                ) { Text("Criar playlist") }
             }
         },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    val id = viewModel.library.createPlaylist(name.trim())
-                    if (videoId != null) viewModel.save(videoId, title, thumbnail, id)
-                    onDismiss()
-                },
-                enabled = name.isNotBlank(),
-            ) { Text("Criar") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Fechar") } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Concluir") } },
     )
 }
 
 @Composable
-fun ToneDialog(onDismiss: () -> Unit, onConfirm: (Int) -> Unit) {
-    var semitones by remember { mutableIntStateOf(0) }
+private fun FormatChips(audioOnly: Boolean, onChange: (Boolean) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = !audioOnly, onClick = { onChange(false) }, label = { Text("Vídeo") })
+        FilterChip(selected = audioOnly, onClick = { onChange(true) }, label = { Text("Só a música") })
+    }
+}
+
+/** Escolhe formato e tom antes de gravar na memória do celular. */
+@Composable
+fun DownloadDialog(
+    initialTone: Int = 0,
+    audioSource: Boolean = false,
+    onDismiss: () -> Unit,
+    onConfirm: (Int, Boolean) -> Unit,
+) {
+    var semitones by remember { mutableIntStateOf(initialTone) }
+    var audioOnly by remember { mutableStateOf(audioSource) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Baixar em qual tom?") },
+        title = { Text("Baixar para o celular") },
         text = {
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                ToneStepper(semitones) { semitones = it }
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!audioSource) FormatChips(audioOnly) { audioOnly = it }
+                ToneStepper(semitones, Modifier.align(Alignment.CenterHorizontally)) { semitones = it }
+                Text(
+                    if (audioOnly) "Vai para a pasta Music/TomCerto (M4A)." else "Vai para a pasta Movies/TomCerto (MP4).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                onConfirm(semitones)
+                onConfirm(semitones, audioOnly)
                 onDismiss()
             }) { Text("Baixar") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } },
     )
+}
+
+/** Escolhe entre sequência, aleatório e repetição. */
+@Composable
+fun ModeChip(mode: PlayMode, onChange: (PlayMode) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        AssistChip(onClick = { open = true }, label = { Text("${mode.label} ▾") }, shape = RoundedCornerShape(20.dp))
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            PlayMode.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(if (option == mode) "✓ ${option.label}" else option.label) },
+                    onClick = {
+                        open = false
+                        onChange(option)
+                    },
+                )
+            }
+        }
+    }
 }
 
 /** Tocar no valor volta ao tom original. */

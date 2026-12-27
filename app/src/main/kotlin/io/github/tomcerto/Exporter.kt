@@ -2,6 +2,7 @@ package io.github.tomcerto
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.media3.common.MediaItem
@@ -30,37 +31,62 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * Salva o original na biblioteca do app, ou grava na galeria (Movies/TomCerto) com o tom alterado.
+ * Salva o original na biblioteca do app, ou grava na memória do celular com o tom alterado.
  * A imagem é sempre copiada sem recodificar.
  */
 @UnstableApi
 class Exporter(private val context: Context) {
 
     /** Baixa sem alterar o áudio e grava em [target]. */
-    suspend fun saveOriginal(video: Video, target: File, onProgress: (String, Float) -> Unit) =
+    suspend fun saveOriginal(video: Video, target: File, audioOnly: Boolean, onProgress: (String, Float) -> Unit) =
         inWorkspace { directory ->
-            val (videoFile, audioFile) = fetch(video, directory, onProgress)
-            val result = if (audioFile == null) {
-                videoFile
+            val result = if (audioOnly) {
+                File(directory, "result.m4a").also { file ->
+                    val source = fetchAudio(video, directory, onProgress)
+                    transform(null, Uri.fromFile(source), 0, file) { onProgress("Preparando a música", it) }
+                }
             } else {
-                File(directory, "result.mp4").also { file ->
-                    transform(videoFile, audioFile, 0, file) { onProgress("Juntando áudio e vídeo", it) }
+                val (videoFile, audioFile) = fetch(video, directory, onProgress)
+                if (audioFile == null) {
+                    videoFile
+                } else {
+                    File(directory, "result.mp4").also { file ->
+                        transform(Uri.fromFile(videoFile), Uri.fromFile(audioFile), 0, file) {
+                            onProgress("Juntando áudio e vídeo", it)
+                        }
+                    }
                 }
             }
             target.parentFile?.mkdirs()
-            if (!result.renameTo(target)) throw IOException("Não foi possível salvar o vídeo.")
+            if (!result.renameTo(target)) throw IOException("Não foi possível salvar o arquivo.")
         }
 
-    /** Baixa da internet e grava na galeria no tom escolhido. */
-    suspend fun export(video: Video, semitones: Int, onProgress: (String, Float) -> Unit) =
+    /** Baixa da internet e grava no celular no tom escolhido. */
+    suspend fun export(video: Video, semitones: Int, audioOnly: Boolean, onProgress: (String, Float) -> Unit) =
         inWorkspace { directory ->
-            val (videoFile, audioFile) = fetch(video, directory, onProgress)
-            toGallery(videoFile, audioFile, video.title, semitones, directory, onProgress)
+            if (audioOnly) {
+                val source = fetchAudio(video, directory, onProgress)
+                toPhone(null, Uri.fromFile(source), video.title, semitones, directory, onProgress)
+            } else {
+                val (videoFile, audioFile) = fetch(video, directory, onProgress)
+                toPhone(Uri.fromFile(videoFile), audioFile?.let(Uri::fromFile), video.title, semitones, directory, onProgress)
+            }
         }
 
-    /** Grava na galeria, no tom escolhido, um vídeo já salvo. */
-    suspend fun exportFile(source: File, title: String, semitones: Int, onProgress: (String, Float) -> Unit) =
-        inWorkspace { directory -> toGallery(source, null, title, semitones, directory, onProgress) }
+    /** Grava no celular, no tom escolhido, um arquivo salvo no app ou de uma pasta. */
+    suspend fun exportFile(
+        source: Uri,
+        title: String,
+        semitones: Int,
+        audioOnly: Boolean,
+        onProgress: (String, Float) -> Unit,
+    ) = inWorkspace { directory ->
+        if (audioOnly) {
+            toPhone(null, source, title, semitones, directory, onProgress)
+        } else {
+            toPhone(source, null, title, semitones, directory, onProgress)
+        }
+    }
 
     private suspend fun inWorkspace(block: suspend (File) -> Unit) {
         val directory = File(context.cacheDir, "export").apply {
@@ -83,18 +109,27 @@ class Exporter(private val context: Context) {
         return videoFile to audioFile
     }
 
-    private suspend fun toGallery(
-        video: File,
-        audio: File?,
+    private suspend fun fetchAudio(video: Video, directory: File, onProgress: (String, Float) -> Unit): File {
+        // Sem faixa de áudio separada, baixa o vídeo junto e descarta a imagem depois.
+        val file = File(directory, "audio.m4a")
+        download(video.audioUrl ?: video.videoUrl, file) { onProgress("Baixando a música", it) }
+        return file
+    }
+
+    /** Sem [video], o resultado é só o áudio. */
+    private suspend fun toPhone(
+        video: Uri?,
+        audio: Uri?,
         title: String,
         semitones: Int,
         directory: File,
         onProgress: (String, Float) -> Unit,
     ) {
-        val result = File(directory, "result.mp4")
-        transform(video, audio, semitones, result) { onProgress("Gerando o vídeo", it) }
-        onProgress("Salvando na galeria", 1f)
-        saveToGallery(result, fileName(title, semitones))
+        val music = video == null
+        val result = File(directory, if (music) "result.m4a" else "result.mp4")
+        transform(video, audio, semitones, result) { onProgress("Gerando o arquivo", it) }
+        onProgress("Salvando no celular", 1f)
+        saveToPhone(result, fileName(title, semitones, music), music)
     }
 
     private suspend fun download(url: String, file: File, onProgress: (Float) -> Unit) =
@@ -140,26 +175,29 @@ class Exporter(private val context: Context) {
 
     // O Transformer precisa ser criado e consultado na mesma thread (a principal).
     private suspend fun transform(
-        video: File,
-        audio: File?,
+        video: Uri?,
+        audio: Uri?,
         semitones: Int,
         result: File,
         onProgress: (Float) -> Unit,
     ) = withContext(Dispatchers.Main) {
-        fun item(file: File) = EditedMediaItem.Builder(MediaItem.fromUri(android.net.Uri.fromFile(file)))
+        fun item(uri: Uri) = EditedMediaItem.Builder(MediaItem.fromUri(uri))
         fun pitched(builder: EditedMediaItem.Builder): EditedMediaItem {
             // No tom original o áudio passa intacto.
             if (semitones != 0) builder.setEffects(Effects(listOf(PitchAudioProcessor(semitones)), emptyList()))
             return builder.build()
         }
 
-        val composition = if (audio == null) {
-            Composition.Builder(EditedMediaItemSequence.withAudioAndVideoFrom(listOf(pitched(item(video))))).build()
-        } else {
+        val composition = if (video != null && audio != null) {
             Composition.Builder(
                 EditedMediaItemSequence.withVideoFrom(listOf(item(video).build())),
                 EditedMediaItemSequence.withAudioFrom(listOf(pitched(item(audio)))),
             ).setTransmuxVideo(true).setTransmuxAudio(semitones == 0).build()
+        } else if (video != null) {
+            Composition.Builder(EditedMediaItemSequence.withAudioAndVideoFrom(listOf(pitched(item(video))))).build()
+        } else {
+            val music = pitched(item(requireNotNull(audio)).setRemoveVideo(true))
+            Composition.Builder(EditedMediaItemSequence.withAudioFrom(listOf(music))).build()
         }
 
         coroutineScope {
@@ -206,21 +244,27 @@ class Exporter(private val context: Context) {
         currentCoroutineContext().ensureActive()
     }
 
-    private suspend fun saveToGallery(file: File, name: String) = withContext(Dispatchers.IO) {
+    /** Vídeos vão para Movies/TomCerto e músicas para Music/TomCerto, na memória do celular. */
+    private suspend fun saveToPhone(file: File, name: String, music: Boolean) = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        val folder = if (music) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/TomCerto")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, if (music) "audio/mp4" else "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/TomCerto")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val collection = if (music) {
+            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
         val uri = resolver.insert(collection, values) ?: throw IOException("Não foi possível criar o arquivo.")
         try {
             val output = resolver.openOutputStream(uri) ?: throw IOException("Não foi possível gravar o arquivo.")
             output.use { target -> file.inputStream().use { it.copyTo(target) } }
             values.clear()
-            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
         } catch (error: Throwable) {
             resolver.delete(uri, null, null)
@@ -228,9 +272,9 @@ class Exporter(private val context: Context) {
         }
     }
 
-    private fun fileName(title: String, semitones: Int): String {
+    private fun fileName(title: String, semitones: Int, music: Boolean): String {
         val clean = title.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), " ").trim().take(80).ifEmpty { "video" }
-        val tone = if (semitones > 0) "+$semitones" else "$semitones"
-        return "$clean (tom $tone).mp4"
+        val suffix = if (semitones == 0) "" else " (tom ${tone(semitones)})"
+        return "$clean$suffix.${if (music) "m4a" else "mp4"}"
     }
 }
